@@ -1,0 +1,90 @@
+name: seal-build
+
+# Builds log4j 1.2.17 with Maven on JDK 7 (the jar targets Java 1.4 bytecode via
+# maven-compiler-plugin source/target 1.4) and runs the project's own test suite:
+# the pom's antrun "runAll" execution, bound to the Maven test phase, which runs
+# tests/build.xml target runAll (the regression suite) on the freshly compiled classes.
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated tests/build.xml test targets to run instead of runAll (e.g. 'Core PatternParser')"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      MAVEN_IMAGE: maven:3-jdk-7
+      ANT_VERSION: 1.9.16
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Maven repository
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: m2-jdk7-${{ hashFiles('pom.xml') }}
+          restore-keys: m2-jdk7-
+
+      - name: Cache Apache Ant (filtered test runs)
+        if: ${{ inputs.test-filter != '' }}
+        uses: actions/cache@v4
+        with:
+          path: ~/ant
+          key: ant-${{ env.ANT_VERSION }}
+
+      - name: Download Apache Ant (filtered test runs)
+        if: ${{ inputs.test-filter != '' }}
+        run: |
+          if [ ! -x "$HOME/ant/apache-ant-${ANT_VERSION}/bin/ant" ]; then
+            mkdir -p "$HOME/ant"
+            curl -fsSL "https://archive.apache.org/dist/ant/binaries/apache-ant-${ANT_VERSION}-bin.tar.gz" | tar -xz -C "$HOME/ant"
+          fi
+
+      - name: Build and test (mvn verify on JDK 7)
+        run: |
+          mkdir -p "$HOME/.m2/repository" "$HOME/ant"
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            # Scoped run: package the jar with the pom's own bundle goal (skipping the
+            # test-phase runAll execution), then run only the named tests/build.xml targets.
+            CMD="mvn -B -Dmaven.site.skip=true clean test-compile bundle:bundle &&/opt/ant/apache-ant-${ANT_VERSION}/bin/ant -f tests/build.xml -Dlog4j.jar=/src/target/classes -Dproject.lib.home=/src/target -Dm2_repo=/root/.m2/repository ${{ inputs.test-filter }}"
+          else
+            CMD="mvn -B -Dmaven.site.skip=true clean verify"
+          fi
+          set -o pipefail
+          docker run --rm --platform linux/amd64 \
+            -v "$PWD":/src -w /src \
+            -v "$HOME/.m2":/root/.m2 \
+            -v "$HOME/ant":/opt/ant \
+            "$MAVEN_IMAGE" bash -c "java -version && mvn -version && $CMD" 2>&1 | tee build.log
+
+      - name: Test summary
+        if: ${{ always() }}
+        run: |
+          echo "==================== log4j test summary ===================="
+          awk '
+            /\[junit\] Running /      { cls=$NF; want=1; next }
+            want && /Tests run:/      {
+              line=$0; sub(/.*Tests run:/, "Tests run:", line);
+              split(line, f, /[:,]/);
+              run=f[2]+0; fail=f[4]+0; err=f[6]+0;
+              printf "  %-60s run=%d failures=%d errors=%d\n", cls, run, fail, err;
+              T+=run; F+=fail; E+=err; C++; want=0
+            }
+            END {
+              printf "TOTAL: %d test classes, %d tests run, %d passed, %d failures, %d errors\n", C, T, T-F-E, F, E
+            }' build.log
+          echo "Not executed on this Linux leg (with reason):"
+          echo "  NTEventLogAppender target (org.apache.log4j.nt.NTEventLogAppenderTest): tests/build.xml guards it with if=\"is-windows\"; it needs Windows and NTEventLogAppender.dll"
+          echo "  DRFA, RFA, ERFA, Syslog, Socket targets: defined in tests/build.xml but not part of upstream's runAll/regression target, which this build runs as upstream does"
+
+      - name: Upload jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: log4j-jar
+          path: target/log4j-1.2.17.jar
+          if-no-files-found: error
